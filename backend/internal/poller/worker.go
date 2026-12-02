@@ -3,6 +3,7 @@ package poller
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"strconv"
@@ -102,6 +103,15 @@ func (w *Worker) syncUserWithRecord(ctx context.Context, ra string, d2lEnabled, 
 	legacyCtx, cancelLegacy := context.WithTimeout(ctx, 45*time.Second)
 	defer cancelLegacy()
 	created, legacyErr := w.syncLegacy(legacyCtx, ra, seedOnly)
+	if !seedOnly && errors.Is(legacyErr, portal.ErrInvalidCredentials) {
+		_ = w.store.DisablePolling(ra)
+		w.portal.EvictSession(ra)
+		if w.d2l != nil {
+			w.d2l.EvictSession(ra)
+		}
+		log.Printf("poller: disabled background polling for %s due to invalid portal credentials", ra)
+		return created, legacyErr
+	}
 
 	if d2lEnabled && w.d2l != nil {
 		d2lCtx, cancelD2L := context.WithTimeout(ctx, 60*time.Second)

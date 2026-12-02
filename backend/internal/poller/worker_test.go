@@ -270,3 +270,43 @@ func TestSyncD2LSeedsAndDetectsNewPostsEvenWithOptional403(t *testing.T) {
 		t.Fatalf("expected 4 stored notifications, got %d err=%v", len(notifs), err)
 	}
 }
+
+func TestSyncLegacyInvalidCredentialsDisablesPolling(t *testing.T) {
+	store, err := storage.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer store.Close()
+
+	if err := store.UpsertUser(storage.UserRecord{
+		RA:                "1234567",
+		Perfil:            "alunograd",
+		Name:              "Aluno Exemplo",
+		EncryptedPassword: "enc",
+		PollingEnabled:    true,
+	}); err != nil {
+		t.Fatalf("upsert user: %v", err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/index/login.php?erro=1", http.StatusFound)
+	}))
+	defer srv.Close()
+
+	pm := portal.NewManager(srv.URL, func(string) (string, string, error) {
+		return "stale-pass", "alunograd", nil
+	})
+	w := NewWorker(store, nil, pm, nil, 0, true)
+
+	_, err = w.syncUserWithRecord(context.Background(), "1234567", false, false, false)
+	if err == nil {
+		t.Fatal("expected error on invalid portal credentials")
+	}
+	u, err := store.GetUser("1234567")
+	if err != nil || u == nil {
+		t.Fatalf("get user: %v", err)
+	}
+	if u.PollingEnabled {
+		t.Fatal("expected background polling to be disabled after ErrInvalidCredentials")
+	}
+}

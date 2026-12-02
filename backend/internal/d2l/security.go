@@ -25,8 +25,9 @@ func IsAllowedFilePath(p string) bool {
 	}
 	lowerClean := strings.ToLower(cleaned)
 	if strings.HasPrefix(lowerClean, "/d2l/api/le/") {
-		return strings.Contains(lowerClean, "/attachments/") ||
-			strings.HasSuffix(lowerClean, "/file") ||
+		return isAllowedTopicFilePath(lowerClean) ||
+			isAllowedNewsAttachmentPath(lowerClean) ||
+			isAllowedDropboxAttachmentPath(lowerClean) ||
 			isAllowedSubmissionFilePath(lowerClean)
 	}
 	allowed := []string{
@@ -73,6 +74,49 @@ func isPositiveIntSegment(seg string) bool {
 		}
 	}
 	return true
+}
+
+func isAllowedTopicFilePath(lowerClean string) bool {
+	segs := strings.Split(strings.TrimPrefix(lowerClean, "/"), "/")
+	return len(segs) == 9 &&
+		segs[0] == "d2l" &&
+		segs[1] == "api" &&
+		segs[2] == "le" &&
+		isAllowedD2LAPIVersion(segs[3]) &&
+		isPositiveIntSegment(segs[4]) &&
+		segs[5] == "content" &&
+		segs[6] == "topics" &&
+		isPositiveIntSegment(segs[7]) &&
+		segs[8] == "file"
+}
+
+func isAllowedNewsAttachmentPath(lowerClean string) bool {
+	segs := strings.Split(strings.TrimPrefix(lowerClean, "/"), "/")
+	return len(segs) == 9 &&
+		segs[0] == "d2l" &&
+		segs[1] == "api" &&
+		segs[2] == "le" &&
+		isAllowedD2LAPIVersion(segs[3]) &&
+		isPositiveIntSegment(segs[4]) &&
+		segs[5] == "news" &&
+		isPositiveIntSegment(segs[6]) &&
+		segs[7] == "attachments" &&
+		isPositiveIntSegment(segs[8])
+}
+
+func isAllowedDropboxAttachmentPath(lowerClean string) bool {
+	segs := strings.Split(strings.TrimPrefix(lowerClean, "/"), "/")
+	return len(segs) == 10 &&
+		segs[0] == "d2l" &&
+		segs[1] == "api" &&
+		segs[2] == "le" &&
+		isAllowedD2LAPIVersion(segs[3]) &&
+		isPositiveIntSegment(segs[4]) &&
+		segs[5] == "dropbox" &&
+		segs[6] == "folders" &&
+		isPositiveIntSegment(segs[7]) &&
+		segs[8] == "attachments" &&
+		isPositiveIntSegment(segs[9])
 }
 
 func isAllowedSubmissionFilePath(lowerClean string) bool {

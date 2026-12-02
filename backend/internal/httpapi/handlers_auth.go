@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"crypto/subtle"
 	"errors"
 	"log"
 	"net/http"
@@ -50,7 +51,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "perfil acadêmico inválido")
 		return
 	}
-	if !s.loginRALim.Allow(req.RA) {
+	if !s.loginRALim.Allow(ip + ":" + req.RA) {
 		writeError(w, http.StatusTooManyRequests, "muitas tentativas para este RA; aguarde alguns minutos")
 		return
 	}
@@ -65,7 +66,15 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	encPass, err := s.crypto.Encrypt(req.Password)
+	passwordChanged := false
+	if existing, err := s.store.GetUser(info.RA); err == nil && existing != nil && existing.EncryptedPassword != "" {
+		if prevPass, _, decErr := s.crypto.DecryptForUser(info.RA, existing.EncryptedPassword); decErr != nil ||
+			subtle.ConstantTimeCompare([]byte(prevPass), []byte(req.Password)) != 1 {
+			passwordChanged = true
+		}
+	}
+
+	encPass, err := s.crypto.EncryptForUser(info.RA, req.Password)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "erro interno de criptografia")
 		return
@@ -80,6 +89,12 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}); err != nil {
 		writeError(w, http.StatusInternalServerError, "erro ao salvar usuário")
 		return
+	}
+	if passwordChanged {
+		if err := s.store.IncrementTokenVersion(info.RA); err != nil {
+			writeError(w, http.StatusInternalServerError, "erro ao rotacionar sessão")
+			return
+		}
 	}
 
 	tv, err := s.store.GetTokenVersion(info.RA)
@@ -112,10 +127,11 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	claims := currentClaims(r)
-	if err := s.store.IncrementTokenVersion(claims.RA); err != nil {
+	if err := s.store.RevokeAndDisablePolling(claims.RA); err != nil {
 		writeError(w, http.StatusInternalServerError, "erro ao encerrar sessão")
 		return
 	}
+	s.crypto.RevokeProxyTickets(claims.RA)
 	s.portal.EvictSession(claims.RA)
 	if s.d2l != nil {
 		s.d2l.EvictSession(claims.RA)

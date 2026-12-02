@@ -29,30 +29,34 @@ func main() {
 
 	cry := crypto.NewService(cfg.AppSecret)
 
-	pm := portal.NewManager(cfg.PortalBaseURL, func(ra string) (string, string, error) {
+	decryptForRA := func(ra string) (string, string, error) {
 		u, err := store.GetUser(ra)
 		if err != nil {
 			return "", "", err
 		}
-		if u == nil {
+		if u == nil || u.EncryptedPassword == "" {
 			return "", "", portal.ErrSessionExpired
 		}
-		pass, err := cry.Decrypt(u.EncryptedPassword)
+		pass, needsUpgrade, err := cry.DecryptForUser(ra, u.EncryptedPassword)
 		if err != nil {
 			return "", "", err
 		}
+		if needsUpgrade {
+			if upgraded, encErr := cry.EncryptForUser(ra, pass); encErr == nil {
+				_ = store.UpdateEncryptedPassword(ra, upgraded)
+			}
+		}
 		return pass, u.Perfil, nil
-	})
+	}
+
+	pm := portal.NewManager(cfg.PortalBaseURL, decryptForRA)
 
 	dm := d2l.NewManager(cfg.D2LBaseURL, func(ra string) (string, error) {
-		u, err := store.GetUser(ra)
-		if err != nil {
-			return "", err
-		}
-		if u == nil {
+		pass, _, err := decryptForRA(ra)
+		if errors.Is(err, portal.ErrSessionExpired) {
 			return "", d2l.ErrSessionExpired
 		}
-		return cry.Decrypt(u.EncryptedPassword)
+		return pass, err
 	})
 
 	worker := poller.NewWorker(store, cry, pm, dm, time.Duration(cfg.PollIntervalMinutes)*time.Minute, cfg.NotifyAbsences)

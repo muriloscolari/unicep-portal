@@ -286,11 +286,38 @@ func (s *Store) IncrementTokenVersion(ra string) error {
 	return err
 }
 
-// ListPollingUsers returns all users with background polling enabled.
+// RevokeAndDisablePolling invalidates all JWTs for ra, stops background polling, and wipes stored credentials.
+func (s *Store) RevokeAndDisablePolling(ra string) error {
+	now := time.Now().UTC().Format(time.RFC3339)
+	_, err := s.db.Exec(`
+UPDATE users
+SET token_version = token_version + 1,
+	polling_enabled = 0,
+	encrypted_password = '',
+	updated_at = ?
+WHERE ra = ?`, now, ra)
+	return err
+}
+
+// DisablePolling stops background polling for ra (e.g., after invalid upstream credentials).
+func (s *Store) DisablePolling(ra string) error {
+	now := time.Now().UTC().Format(time.RFC3339)
+	_, err := s.db.Exec(`UPDATE users SET polling_enabled = 0, updated_at = ? WHERE ra = ?`, now, ra)
+	return err
+}
+
+// UpdateEncryptedPassword persists an upgraded encrypted password ciphertext for ra.
+func (s *Store) UpdateEncryptedPassword(ra, encryptedPassword string) error {
+	now := time.Now().UTC().Format(time.RFC3339)
+	_, err := s.db.Exec(`UPDATE users SET encrypted_password = ?, updated_at = ? WHERE ra = ?`, encryptedPassword, now, ra)
+	return err
+}
+
+// ListPollingUsers returns all users with background polling enabled and non-empty stored credentials.
 func (s *Store) ListPollingUsers() ([]UserRecord, error) {
 	rows, err := s.db.Query(`
 SELECT ra, perfil, name, campus, encrypted_password, polling_enabled, d2l_polling_enabled, token_version, last_login_at
-FROM users WHERE polling_enabled = 1`)
+FROM users WHERE polling_enabled = 1 AND encrypted_password != ''`)
 	if err != nil {
 		return nil, err
 	}
@@ -354,7 +381,18 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 	if err != nil || affected == 0 {
 		return 0, err
 	}
-	return res.LastInsertId()
+	id, err := res.LastInsertId()
+	if err != nil {
+		return 0, err
+	}
+	if n.PeriodKey == "test" {
+		_, _ = s.db.Exec(`
+DELETE FROM notifications
+WHERE ra = ? AND period_key = 'test' AND id NOT IN (
+	SELECT id FROM notifications WHERE ra = ? AND period_key = 'test' ORDER BY id DESC LIMIT 20
+)`, n.RA, n.RA)
+	}
+	return id, nil
 }
 
 // ListNotifications returns recent notifications for a student, optionally filtering unread only.

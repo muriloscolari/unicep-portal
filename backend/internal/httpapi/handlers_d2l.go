@@ -16,6 +16,11 @@ func (s *Server) handleD2LOverview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	claims := currentClaims(r)
+	if !s.d2lOverviewAllLim.Allow("d2lovall:" + claims.RA) {
+		w.Header().Set("Retry-After", "60")
+		writeErrorWithCode(w, http.StatusTooManyRequests, "rate_limited", "muitas consultas na Sala Virtual; aguarde um instante")
+		return
+	}
 	forceRefresh := r.URL.Query().Get("refresh") == "1" || strings.EqualFold(r.URL.Query().Get("refresh"), "true")
 	if forceRefresh {
 		if !s.d2lOverviewLim.Allow("d2loverview:" + claims.RA) {
@@ -136,6 +141,11 @@ func (s *Server) handleD2LFile(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	release, ok := s.acquireFileDownloadSlot(w, r, "d2lfile:"+ra)
+	if !ok {
+		return
+	}
+	defer release()
 	raw, ct, cd, err := s.d2l.FetchRaw(r.Context(), ra, relPath)
 	if err != nil {
 		s.writeD2LErr(w, err)

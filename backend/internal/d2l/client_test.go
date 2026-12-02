@@ -232,6 +232,7 @@ func TestD2LClientPassiveFlow(t *testing.T) {
 func TestIsAllowedFilePath(t *testing.T) {
 	allowed := []string{
 		"/d2l/api/le/1.74/50001/content/topics/501/file?stream=false",
+		"/d2l/api/le/1.74/50001/news/10/attachments/77",
 		"/d2l/api/le/1.74/50001/dropbox/folders/10/attachments/77",
 		"/d2l/api/le/1.74/50001/dropbox/folders/10/submissions/55/files/88",
 		"/content/enforced/50001-DSW/aula1.pdf?ou=50001",
@@ -250,6 +251,8 @@ func TestIsAllowedFilePath(t *testing.T) {
 		"/d2l/api/le/1.74/50001/dropbox/folders/10/submissions/0/files/88",
 		"/d2l/api/le/1.74/50001/dropbox/folders/10/submissions/abc/files/88",
 		"/d2l/api/le/1.74/50001/dropbox/folders/10/submissions/55/files/",
+		"/d2l/api/le/1.74/50001/news/10/attachments/77/extra",
+		"/d2l/api/le/1.74/50001/evil/file",
 		"/d2l/api/le/1.74/50001/content/../../secret",
 		"/d2l/lp/auth/login/login.d2l",
 	}

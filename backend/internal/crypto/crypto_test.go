@@ -23,7 +23,7 @@ func TestEncryptDecryptAndJWT(t *testing.T) {
 
 	// Verify legacy single-SHA256 encrypted values remain decryptable for migration.
 	legacySum := sha256.Sum256([]byte(secret))
-	legacyCipher, err := sealAESGCM(legacySum[:], "Legacy@1")
+	legacyCipher, err := sealAESGCM(legacySum[:], "Legacy@1", nil)
 	if err != nil {
 		t.Fatalf("legacy encrypt: %v", err)
 	}
@@ -33,8 +33,24 @@ func TestEncryptDecryptAndJWT(t *testing.T) {
 	}
 
 	// Verify encKey and jwtKey are separated (legacy key cannot decrypt new ciphertexts).
-	if _, err := openAESGCM(legacySum[:], []byte(cipher)); err == nil {
+	if _, err := openAESGCM(legacySum[:], []byte(cipher), nil); err == nil {
 		t.Fatal("expected domain-separated ciphertext to differ from legacy key")
+	}
+
+	// Verify v2 user-bound AAD prevents cross-RA ciphertext swapping.
+	v2Cipher, err := svc.EncryptForUser("1234567", "UserSecret@1")
+	if err != nil {
+		t.Fatalf("encrypt for user: %v", err)
+	}
+	v2Plain, needsUpgrade, err := svc.DecryptForUser("1234567", v2Cipher)
+	if err != nil || needsUpgrade || v2Plain != "UserSecret@1" {
+		t.Fatalf("unexpected v2 decrypt: plain=%q upgrade=%v err=%v", v2Plain, needsUpgrade, err)
+	}
+	if _, _, err := svc.DecryptForUser("7654321", v2Cipher); err == nil {
+		t.Fatal("expected cross-RA decrypt of v2 ciphertext to fail")
+	}
+	if legPlain, legUpgrade, err := svc.DecryptForUser("1234567", legacyCipher); err != nil || !legUpgrade || legPlain != "Legacy@1" {
+		t.Fatalf("expected legacy decrypt via DecryptForUser with needsUpgrade=true, got plain=%q upgrade=%v err=%v", legPlain, legUpgrade, err)
 	}
 
 	tok, _, err := svc.IssueToken("1234567", "alunograd", 2)
@@ -76,5 +92,16 @@ func TestProxyTicketsAreSingleUseAndPathBound(t *testing.T) {
 	}
 	if _, err := svc.ConsumeProxyTicket(ticket2, path); err == nil {
 		t.Fatal("expected burned ticket after mismatch to fail")
+	}
+
+	// RevokeProxyTickets must invalidate only the target user's pending tickets.
+	tUserA, _ := svc.IssueProxyTicket("1111111", path)
+	tUserB, _ := svc.IssueProxyTicket("2222222", path)
+	svc.RevokeProxyTickets("1111111")
+	if _, err := svc.ConsumeProxyTicket(tUserA, path); err == nil {
+		t.Fatal("expected revoked ticket for user A to fail")
+	}
+	if raB, err := svc.ConsumeProxyTicket(tUserB, path); err != nil || raB != "2222222" {
+		t.Fatalf("expected user B ticket to remain valid, got ra=%q err=%v", raB, err)
 	}
 }

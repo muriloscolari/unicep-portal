@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"strings"
 	"sync"
 	"time"
 
@@ -67,7 +68,16 @@ func deriveSubkey(secret, label string) []byte {
 
 // Encrypt encrypts plaintext using the dedicated AES-256-GCM key and encodes nonce+ciphertext as base64.
 func (s *Service) Encrypt(plaintext string) (string, error) {
-	return sealAESGCM(s.encKey, plaintext)
+	return sealAESGCM(s.encKey, plaintext, nil)
+}
+
+// EncryptForUser encrypts plaintext bound to ra via AES-256-GCM Associated Data (v2 format).
+func (s *Service) EncryptForUser(ra, plaintext string) (string, error) {
+	sealed, err := sealAESGCM(s.encKey, plaintext, aadForUser(ra))
+	if err != nil {
+		return "", err
+	}
+	return "v2:" + sealed, nil
 }
 
 // Decrypt decodes and decrypts a base64 AES-256-GCM payload, falling back to the legacy key format if needed.
@@ -76,14 +86,36 @@ func (s *Service) Decrypt(encoded string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if plain, err := openAESGCM(s.encKey, raw); err == nil {
+	if plain, err := openAESGCM(s.encKey, raw, nil); err == nil {
 		return plain, nil
 	}
 	// Compatibility fallback for credentials encrypted with v1.0/v1.1 single-key derivation.
-	return openAESGCM(s.legacyKey, raw)
+	return openAESGCM(s.legacyKey, raw, nil)
 }
 
-func sealAESGCM(key []byte, plaintext string) (string, error) {
+// DecryptForUser decrypts a user-bound v2 ciphertext (or falls back to un-bound v1/legacy ciphertexts),
+// reporting needsReencrypt=true when the stored value should be upgraded to v2.
+func (s *Service) DecryptForUser(ra, encoded string) (string, bool, error) {
+	if strings.HasPrefix(encoded, "v2:") {
+		raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(encoded, "v2:"))
+		if err != nil {
+			return "", false, err
+		}
+		plain, err := openAESGCM(s.encKey, raw, aadForUser(ra))
+		return plain, false, err
+	}
+	plain, err := s.Decrypt(encoded)
+	if err != nil {
+		return "", false, err
+	}
+	return plain, true, nil
+}
+
+func aadForUser(ra string) []byte {
+	return []byte("unicep-portal:ra:" + ra)
+}
+
+func sealAESGCM(key []byte, plaintext string, aad []byte) (string, error) {
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return "", err
@@ -96,11 +128,11 @@ func sealAESGCM(key []byte, plaintext string) (string, error) {
 	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
 		return "", err
 	}
-	sealed := gcm.Seal(nonce, nonce, []byte(plaintext), nil)
+	sealed := gcm.Seal(nonce, nonce, []byte(plaintext), aad)
 	return base64.StdEncoding.EncodeToString(sealed), nil
 }
 
-func openAESGCM(key, raw []byte) (string, error) {
+func openAESGCM(key, raw, aad []byte) (string, error) {
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return "", err
@@ -113,7 +145,7 @@ func openAESGCM(key, raw []byte) (string, error) {
 		return "", errors.New("ciphertext too short")
 	}
 	nonce, ciphertext := raw[:gcm.NonceSize()], raw[gcm.NonceSize():]
-	plain, err := gcm.Open(nil, nonce, ciphertext, nil)
+	plain, err := gcm.Open(nil, nonce, ciphertext, aad)
 	if err != nil {
 		return "", err
 	}
@@ -223,4 +255,15 @@ func (s *Service) ConsumeProxyTicket(ticket, path string) (string, error) {
 		return "", errors.New("proxy ticket path mismatch")
 	}
 	return entry.ra, nil
+}
+
+// RevokeProxyTickets invalidates any pending proxy tickets issued for ra (e.g., on logout).
+func (s *Service) RevokeProxyTickets(ra string) {
+	s.ticketMu.Lock()
+	defer s.ticketMu.Unlock()
+	for k, v := range s.tickets {
+		if v.ra == ra {
+			delete(s.tickets, k)
+		}
+	}
 }

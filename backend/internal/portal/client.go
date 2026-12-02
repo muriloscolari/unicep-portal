@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -19,11 +20,19 @@ import (
 	"golang.org/x/text/encoding/charmap"
 )
 
+const (
+	maxBodyBytes   = 16 << 20
+	maxSessions    = 4096
+	sessionIdleTTL = 2 * time.Hour
+)
+
 var (
 	// ErrInvalidCredentials indicates the portal rejected username/password/profile.
 	ErrInvalidCredentials = errors.New("invalid portal credentials")
 	// ErrSessionExpired indicates the portal redirected to session_abandon.asp or login.php.
 	ErrSessionExpired = errors.New("portal session expired")
+	// ErrFileTooLarge indicates an upstream portal response exceeded the 16 MiB limit.
+	ErrFileTooLarge = errors.New("arquivo excede o limite de 16 MB")
 )
 
 // CredentialProvider resolves a user's stored password and profile for transparent re-login.
@@ -40,11 +49,12 @@ type Manager struct {
 }
 
 type studentSession struct {
-	mu      sync.Mutex
-	client  *http.Client
-	jar     *cookiejar.Jar
-	info    StudentInfo
-	nacOpen bool
+	mu           sync.Mutex
+	client       *http.Client
+	jar          *cookiejar.Jar
+	info         StudentInfo
+	nacOpen      bool
+	lastUsedNano atomic.Int64
 }
 
 // NewManager creates a portal client manager targeting baseURL.
@@ -74,25 +84,11 @@ func (m *Manager) EvictSession(ra string) {
 	delete(m.sessions, ra)
 }
 
-func (m *Manager) getOrCreateSession(ra, perfil string) (*studentSession, error) {
-	m.mu.RLock()
-	s, ok := m.sessions[ra]
-	m.mu.RUnlock()
-	if ok {
-		return s, nil
-	}
-
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if s, ok = m.sessions[ra]; ok {
-		return s, nil
-	}
-
+func (m *Manager) newHTTPClient() (*http.Client, *cookiejar.Jar, error) {
 	jar, err := cookiejar.New(nil)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-
 	client := &http.Client{
 		Jar:     jar,
 		Timeout: 25 * time.Second,
@@ -110,6 +106,32 @@ func (m *Manager) getOrCreateSession(ra, perfil string) (*studentSession, error)
 			return nil
 		},
 	}
+	return client, jar, nil
+}
+
+func (m *Manager) getOrCreateSession(ra, perfil string) (*studentSession, error) {
+	now := time.Now()
+	m.mu.RLock()
+	s, ok := m.sessions[ra]
+	m.mu.RUnlock()
+	if ok {
+		s.lastUsedNano.Store(now.UnixNano())
+		return s, nil
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if s, ok = m.sessions[ra]; ok {
+		s.lastUsedNano.Store(now.UnixNano())
+		return s, nil
+	}
+
+	m.evictSessionsLocked(now)
+
+	client, jar, err := m.newHTTPClient()
+	if err != nil {
+		return nil, err
+	}
 
 	s = &studentSession{
 		client: client,
@@ -119,8 +141,33 @@ func (m *Manager) getOrCreateSession(ra, perfil string) (*studentSession, error)
 			Perfil: perfil,
 		},
 	}
+	s.lastUsedNano.Store(now.UnixNano())
 	m.sessions[ra] = s
 	return s, nil
+}
+
+func (m *Manager) evictSessionsLocked(now time.Time) {
+	cutoff := now.Add(-sessionIdleTTL).UnixNano()
+	for k, existing := range m.sessions {
+		if last := existing.lastUsedNano.Load(); last > 0 && last < cutoff {
+			delete(m.sessions, k)
+		}
+	}
+	for len(m.sessions) >= maxSessions {
+		var oldestKey string
+		var oldestNano int64
+		for k, existing := range m.sessions {
+			last := existing.lastUsedNano.Load()
+			if oldestKey == "" || last < oldestNano {
+				oldestKey = k
+				oldestNano = last
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(m.sessions, oldestKey)
+	}
 }
 
 // Login authenticates against auth_academico.asp, runs validaEntrada.asp, and initializes the ASP/PHP cookies.
@@ -128,28 +175,31 @@ func (m *Manager) Login(ctx context.Context, ra, password, perfil string) (Stude
 	if perfil == "" {
 		perfil = "alunograd"
 	}
+
+	client, jar, err := m.newHTTPClient()
+	if err != nil {
+		return StudentInfo{}, false, err
+	}
+	info, nacOpen, err := m.authenticateClient(ctx, client, jar, ra, password, perfil)
+	if err != nil {
+		return StudentInfo{}, false, err
+	}
+
 	sess, err := m.getOrCreateSession(ra, perfil)
 	if err != nil {
 		return StudentInfo{}, false, err
 	}
 	sess.mu.Lock()
-	defer sess.mu.Unlock()
-
-	if err := m.loginLocked(ctx, sess, ra, password, perfil); err != nil {
-		return StudentInfo{}, false, err
-	}
-	return sess.info, sess.nacOpen, nil
+	sess.client = client
+	sess.jar = jar
+	sess.info = info
+	sess.nacOpen = nacOpen
+	sess.lastUsedNano.Store(time.Now().UnixNano())
+	sess.mu.Unlock()
+	return info, nacOpen, nil
 }
 
-func (m *Manager) loginLocked(ctx context.Context, sess *studentSession, ra, password, perfil string) error {
-	// Reset jar so stale session cookies cannot poison a fresh login.
-	jar, err := cookiejar.New(nil)
-	if err != nil {
-		return err
-	}
-	sess.jar = jar
-	sess.client.Jar = jar
-
+func (m *Manager) authenticateClient(ctx context.Context, client *http.Client, jar *cookiejar.Jar, ra, password, perfil string) (StudentInfo, bool, error) {
 	form := url.Values{}
 	form.Set("campo", "")
 	form.Set("u", "uni")
@@ -160,11 +210,11 @@ func (m *Manager) loginLocked(ctx context.Context, sess *studentSession, ra, pas
 
 	encodedBody, err := encodeFormISO88591(form)
 	if err != nil {
-		return err
+		return StudentInfo{}, false, err
 	}
 
 	// Do not auto-follow the login 302 so we can inspect where auth_academico.asp redirects.
-	noRedirectClient := *sess.client
+	noRedirectClient := *client
 	noRedirectClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		return http.ErrUseLastResponse
 	}
@@ -172,50 +222,65 @@ func (m *Manager) loginLocked(ctx context.Context, sess *studentSession, ra, pas
 	loginURL := m.baseURL + "/index/auth/auth_academico.asp"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, loginURL, strings.NewReader(encodedBody))
 	if err != nil {
-		return err
+		return StudentInfo{}, false, err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Referer", m.baseURL+"/index/login.php?amb=academico&u=uni")
 
 	resp, err := noRedirectClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("login request: %w", err)
+		return StudentInfo{}, false, fmt.Errorf("login request: %w", err)
 	}
-	_, _ = io.Copy(io.Discard, resp.Body)
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
 	_ = resp.Body.Close()
 
 	loc := resp.Header.Get("Location")
 	if resp.StatusCode != http.StatusFound || loc == "" || strings.Contains(strings.ToLower(loc), "login.php") {
-		return ErrInvalidCredentials
+		return StudentInfo{}, false, ErrInvalidCredentials
 	}
 
+	nacOpen := false
 	// Follow preAvaliacaoInstitucionalDis.php if gated by NAC, then run validaEntrada.asp.
 	if strings.Contains(strings.ToLower(loc), "preavaliacaoinstitucionaldis.php") {
 		preURL := resolveRelative(loginURL, loc)
-		if _, _, err := m.doGetRaw(ctx, sess.client, preURL); err != nil {
-			return fmt.Errorf("load evaluation gate: %w", err)
+		if !m.isSameOriginURL(preURL) {
+			return StudentInfo{}, false, errors.New("blocked external portal redirect")
 		}
-		sess.nacOpen = m.checkNacGate(ctx, sess.client)
-		if _, _, err := m.doGetRaw(ctx, sess.client, m.baseURL+"/MVCGraduacao/Controller/validaEntrada.asp"); err != nil {
-			return fmt.Errorf("validaEntrada: %w", err)
+		if _, _, err := m.doGetRaw(ctx, client, preURL); err != nil {
+			return StudentInfo{}, false, fmt.Errorf("load evaluation gate: %w", err)
+		}
+		nacOpen = m.checkNacGate(ctx, client)
+		if _, _, err := m.doGetRaw(ctx, client, m.baseURL+"/MVCGraduacao/Controller/validaEntrada.asp"); err != nil {
+			return StudentInfo{}, false, fmt.Errorf("validaEntrada: %w", err)
 		}
 	}
 
 	// Load ambiente_estudante.asp to populate usuarioLogado + campus cookies and verify access.
-	body, _, err := m.doGetRaw(ctx, sess.client, m.baseURL+"/ambiente_aluno/ambiente_estudante.asp")
+	body, _, err := m.doGetRaw(ctx, client, m.baseURL+"/ambiente_aluno/ambiente_estudante.asp")
 	if err != nil {
 		if errors.Is(err, ErrSessionExpired) {
-			return ErrInvalidCredentials
+			return StudentInfo{}, false, ErrInvalidCredentials
 		}
-		return fmt.Errorf("enter student portal: %w", err)
+		return StudentInfo{}, false, fmt.Errorf("enter student portal: %w", err)
 	}
 
 	if strings.Contains(strings.ToLower(string(body)), "usuário e/ou senha inválidos") {
-		return ErrInvalidCredentials
+		return StudentInfo{}, false, ErrInvalidCredentials
 	}
 
-	sess.info = m.extractStudentInfo(sess.jar, ra, perfil)
-	return nil
+	info := m.extractStudentInfo(jar, ra, perfil)
+	return info, nacOpen, nil
+}
+
+func (m *Manager) isSameOriginURL(rawURL string) bool {
+	if m.baseHost == "" {
+		return true
+	}
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(parsed.Host, m.baseHost) && strings.EqualFold(parsed.Scheme, m.baseScheme)
 }
 
 func (m *Manager) checkNacGate(ctx context.Context, client *http.Client) bool {
@@ -347,7 +412,22 @@ func (m *Manager) reloginLocked(ctx context.Context, sess *studentSession, ra st
 	if err != nil {
 		return err
 	}
-	return m.loginLocked(ctx, sess, ra, pass, perfil)
+	if perfil == "" {
+		perfil = "alunograd"
+	}
+	client, jar, err := m.newHTTPClient()
+	if err != nil {
+		return err
+	}
+	info, nacOpen, err := m.authenticateClient(ctx, client, jar, ra, pass, perfil)
+	if err != nil {
+		return err
+	}
+	sess.client = client
+	sess.jar = jar
+	sess.info = info
+	sess.nacOpen = nacOpen
+	return nil
 }
 
 func (m *Manager) doGetRaw(ctx context.Context, client *http.Client, targetURL string) ([]byte, string, error) {
@@ -355,25 +435,7 @@ func (m *Manager) doGetRaw(ctx context.Context, client *http.Client, targetURL s
 	if err != nil {
 		return nil, "", err
 	}
-	resp, err := client.Do(req)
-	if err != nil {
-		var urlErr *url.Error
-		if errors.As(err, &urlErr) && errors.Is(urlErr.Err, ErrSessionExpired) {
-			return nil, "", ErrSessionExpired
-		}
-		if errors.Is(err, ErrSessionExpired) {
-			return nil, "", ErrSessionExpired
-		}
-		return nil, "", err
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
-	if err != nil {
-		return nil, "", err
-	}
-	ct := resp.Header.Get("Content-Type")
-	return body, ct, nil
+	return m.executeBoundedRequest(client, req)
 }
 
 func (m *Manager) doPostFormRaw(ctx context.Context, client *http.Client, targetURL string, values url.Values) ([]byte, string, error) {
@@ -386,6 +448,10 @@ func (m *Manager) doPostFormRaw(ctx context.Context, client *http.Client, target
 		return nil, "", err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	return m.executeBoundedRequest(client, req)
+}
+
+func (m *Manager) executeBoundedRequest(client *http.Client, req *http.Request) ([]byte, string, error) {
 	resp, err := client.Do(req)
 	if err != nil {
 		var urlErr *url.Error
@@ -399,12 +465,18 @@ func (m *Manager) doPostFormRaw(ctx context.Context, client *http.Client, target
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
+	if resp.ContentLength > maxBodyBytes {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		return nil, "", ErrFileTooLarge
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes+1))
 	if err != nil {
 		return nil, "", err
 	}
-	ct := resp.Header.Get("Content-Type")
-	return body, ct, nil
+	if int64(len(body)) > maxBodyBytes {
+		return nil, "", ErrFileTooLarge
+	}
+	return body, resp.Header.Get("Content-Type"), nil
 }
 
 func (m *Manager) normalizeURL(relPath string) string {

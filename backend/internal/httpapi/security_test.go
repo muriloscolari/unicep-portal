@@ -135,6 +135,15 @@ func TestJWTRevocationOnLogout(t *testing.T) {
 		t.Fatalf("expected 200 on logout, got %d: %s", logoutRec.Code, logoutRec.Body.String())
 	}
 
+	// Logout must also wipe encrypted credentials and disable background polling.
+	uAfter, err := store.GetUser("1234567")
+	if err != nil || uAfter == nil {
+		t.Fatalf("get user after logout: %v", err)
+	}
+	if uAfter.PollingEnabled || uAfter.EncryptedPassword != "" {
+		t.Fatalf("expected polling disabled and encrypted password cleared after logout, got %+v", uAfter)
+	}
+
 	// Old token must immediately fail with 401 after logout.
 	req2 := httptest.NewRequest(http.MethodGet, "/api/auth/me", nil)
 	req2.Header.Set("Authorization", "Bearer "+tok)
@@ -248,21 +257,34 @@ func TestProxyTicketsSandboxAndPathTraversal(t *testing.T) {
 
 func TestClientIPSpoofingRateLimitBoundAndSecurityHeaders(t *testing.T) {
 	srvNoDev, _, _ := newTestServer(t, "https://cdseducacional.com.br", false)
-	s := &Server{trustedProxies: parseCIDRs([]string{"127.0.0.1/8", "::1/128"})}
+	sNoCF := &Server{trustedProxies: parseCIDRs([]string{"127.0.0.1/8", "::1/128"})}
+	sWithCF := &Server{
+		cfg:            config.Config{TrustCFConnectingIP: true},
+		trustedProxies: parseCIDRs([]string{"127.0.0.1/8", "::1/128"}),
+	}
 
 	untrusted := httptest.NewRequest(http.MethodPost, "/api/auth/login", nil)
 	untrusted.RemoteAddr = "203.0.113.55:4444"
 	untrusted.Header.Set("X-Forwarded-For", "1.2.3.4")
 	untrusted.Header.Set("CF-Connecting-IP", "5.6.7.8")
-	if got := s.clientIP(untrusted); got != "203.0.113.55" {
+	if got := sNoCF.clientIP(untrusted); got != "203.0.113.55" {
 		t.Fatalf("untrusted source spoofed clientIP: got %q", got)
+	}
+
+	// Without TrustCFConnectingIP=true, a spoofed CF-Connecting-IP behind a trusted non-CF proxy is ignored.
+	spoofedCF := httptest.NewRequest(http.MethodPost, "/api/auth/login", nil)
+	spoofedCF.RemoteAddr = "127.0.0.1:5000"
+	spoofedCF.Header.Set("CF-Connecting-IP", "5.6.7.8")
+	spoofedCF.Header.Set("X-Real-IP", "198.51.100.99")
+	if got := sNoCF.clientIP(spoofedCF); got != "198.51.100.99" {
+		t.Fatalf("expected CF-Connecting-IP ignored when TrustCFConnectingIP=false, got %q", got)
 	}
 
 	trusted := httptest.NewRequest(http.MethodPost, "/api/auth/login", nil)
 	trusted.RemoteAddr = "127.0.0.1:5000"
 	trusted.Header.Set("CF-Connecting-IP", "198.51.100.42")
-	if got := s.clientIP(trusted); got != "198.51.100.42" {
-		t.Fatalf("trusted proxy should honor CF-Connecting-IP, got %q", got)
+	if got := sWithCF.clientIP(trusted); got != "198.51.100.42" {
+		t.Fatalf("trusted Cloudflare proxy should honor CF-Connecting-IP, got %q", got)
 	}
 
 	// Bounded rate limiter memory check.
@@ -274,7 +296,7 @@ func TestClientIPSpoofingRateLimitBoundAndSecurityHeaders(t *testing.T) {
 		t.Fatalf("rate limiter exceeded max entries: %d", len(lim.entries))
 	}
 
-	// Dev CORS disabled in prod + hidden dotfiles blocked.
+	// Dev CORS disabled in prod + strict host match in dev + hidden dotfiles blocked.
 	corsReq := httptest.NewRequest(http.MethodGet, "/api/health", nil)
 	corsReq.Header.Set("Origin", "http://localhost:3000")
 	corsRec := httptest.NewRecorder()
@@ -284,6 +306,23 @@ func TestClientIPSpoofingRateLimitBoundAndSecurityHeaders(t *testing.T) {
 	}
 	if corsRec.Header().Get("X-Frame-Options") != "DENY" || corsRec.Header().Get("Content-Security-Policy") == "" {
 		t.Fatalf("missing security headers: %v", corsRec.Header())
+	}
+
+	srvDev, _, _ := newTestServer(t, "https://cdseducacional.com.br", true)
+	badDevOrigin := httptest.NewRequest(http.MethodGet, "/api/health", nil)
+	badDevOrigin.Header.Set("Origin", "http://localhost:80.attacker.test")
+	badDevRec := httptest.NewRecorder()
+	srvDev.ServeHTTP(badDevRec, badDevOrigin)
+	if badDevRec.Header().Get("Access-Control-Allow-Origin") != "" {
+		t.Fatal("expected crafted localhost prefix origin to be rejected")
+	}
+
+	goodDevOrigin := httptest.NewRequest(http.MethodGet, "/api/health", nil)
+	goodDevOrigin.Header.Set("Origin", "http://localhost:8081")
+	goodDevRec := httptest.NewRecorder()
+	srvDev.ServeHTTP(goodDevRec, goodDevOrigin)
+	if goodDevRec.Header().Get("Access-Control-Allow-Origin") != "http://localhost:8081" {
+		t.Fatalf("expected valid localhost dev origin to be allowed, got %q", goodDevRec.Header().Get("Access-Control-Allow-Origin"))
 	}
 
 	dotReq := httptest.NewRequest(http.MethodGet, "/.env", nil)
@@ -549,5 +588,112 @@ func TestD2LErrCodesSettingsAndNoStore(t *testing.T) {
 	srv.ServeHTTP(getRec, getReq)
 	if getRec.Code != http.StatusOK || !strings.Contains(getRec.Body.String(), `"pollingEnabled":false`) {
 		t.Fatalf("expected GET settings pollingEnabled=false, got %d: %s", getRec.Code, getRec.Body.String())
+	}
+}
+
+func TestLogoutRevokesProxyTicketsAndPasswordChangeRotatesTokens(t *testing.T) {
+	var validPass = "pass1"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/index/auth/auth_academico.asp":
+			_ = r.ParseForm()
+			if r.Form.Get("senha") != validPass {
+				http.Redirect(w, r, "/index/login.php?erro=1", http.StatusFound)
+				return
+			}
+			http.SetCookie(w, &http.Cookie{Name: "userName", Value: "Aluno", Path: "/"})
+			http.Redirect(w, r, "/ambiente_aluno/ambiente_estudante.asp", http.StatusFound)
+		case "/ambiente_aluno/ambiente_estudante.asp":
+			_, _ = w.Write([]byte("<html>BOM DIA ALUNO</html>"))
+		case "/ambiente_aluno/Localizacao_salas_v1.pdf":
+			w.Header().Set("Content-Type", "application/pdf")
+			_, _ = w.Write([]byte("%PDF-1.4"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+
+	srv, _, _ := newTestServer(t, upstream.URL, false)
+
+	// Login 1 with pass1.
+	loginBody1 := `{"ra":"1234567","password":"pass1","perfil":"alunograd"}`
+	req1 := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(loginBody1))
+	req1.RemoteAddr = "198.51.100.10:1234"
+	rec1 := httptest.NewRecorder()
+	srv.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("login 1 failed: %d %s", rec1.Code, rec1.Body.String())
+	}
+	var resp1 struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(rec1.Body.Bytes(), &resp1)
+
+	// Issue a proxy ticket, then log out: ticket must be revoked immediately.
+	tReq := httptest.NewRequest(http.MethodPost, "/api/proxy/ticket", strings.NewReader(`{"path":"/ambiente_aluno/Localizacao_salas_v1.pdf"}`))
+	tReq.Header.Set("Authorization", "Bearer "+resp1.Token)
+	tRec := httptest.NewRecorder()
+	srv.ServeHTTP(tRec, tReq)
+	var tResp struct {
+		Ticket string `json:"ticket"`
+	}
+	_ = json.Unmarshal(tRec.Body.Bytes(), &tResp)
+
+	loReq := httptest.NewRequest(http.MethodPost, "/api/auth/logout", nil)
+	loReq.Header.Set("Authorization", "Bearer "+resp1.Token)
+	loRec := httptest.NewRecorder()
+	srv.ServeHTTP(loRec, loReq)
+	if loRec.Code != http.StatusOK {
+		t.Fatalf("logout failed: %d", loRec.Code)
+	}
+
+	pReq := httptest.NewRequest(http.MethodGet, "/api/proxy?path=/ambiente_aluno/Localizacao_salas_v1.pdf&ticket="+tResp.Ticket, nil)
+	pRec := httptest.NewRecorder()
+	srv.ServeHTTP(pRec, pReq)
+	if pRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected pre-logout proxy ticket to be rejected with 401, got %d", pRec.Code)
+	}
+
+	// Re-login with pass1, then change password to pass2: old token must be invalidated.
+	req2 := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(loginBody1))
+	req2.RemoteAddr = "198.51.100.11:1234"
+	rec2 := httptest.NewRecorder()
+	srv.ServeHTTP(rec2, req2)
+	var resp2 struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(rec2.Body.Bytes(), &resp2)
+
+	validPass = "pass2"
+	req3 := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"ra":"1234567","password":"pass2","perfil":"alunograd"}`))
+	req3.RemoteAddr = "198.51.100.12:1234"
+	rec3 := httptest.NewRecorder()
+	srv.ServeHTTP(rec3, req3)
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("login with new password failed: %d %s", rec3.Code, rec3.Body.String())
+	}
+
+	meOld := httptest.NewRequest(http.MethodGet, "/api/auth/me", nil)
+	meOld.Header.Set("Authorization", "Bearer "+resp2.Token)
+	meOldRec := httptest.NewRecorder()
+	srv.ServeHTTP(meOldRec, meOld)
+	if meOldRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected old JWT to be invalidated on password change, got %d", meOldRec.Code)
+	}
+
+	// Attacker sending 6 wrong attempts from IP A must not lock out victim RA from IP B.
+	for i := 0; i < 6; i++ {
+		badReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"ra":"1234567","password":"wrong","perfil":"alunograd"}`))
+		badReq.RemoteAddr = "203.0.113.77:5555"
+		badRec := httptest.NewRecorder()
+		srv.ServeHTTP(badRec, badReq)
+	}
+	legitReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"ra":"1234567","password":"pass2","perfil":"alunograd"}`))
+	legitReq.RemoteAddr = "198.51.100.99:5555"
+	legitRec := httptest.NewRecorder()
+	srv.ServeHTTP(legitRec, legitReq)
+	if legitRec.Code != http.StatusOK {
+		t.Fatalf("expected victim RA from distinct IP not to be locked out, got %d: %s", legitRec.Code, legitRec.Body.String())
 	}
 }

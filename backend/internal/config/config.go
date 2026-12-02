@@ -25,6 +25,7 @@ type Config struct {
 	PollIntervalMinutes int
 	NotifyAbsences      bool
 	RequireSecret       bool
+	TrustCFConnectingIP bool
 	TrustedProxyCIDRs   []string
 }
 
@@ -52,9 +53,9 @@ func LoadFromLookup(lookup func(string) (string, bool)) (Config, error) {
 
 	requireSecret := parseBool(get("REQUIRE_SECRET"), false)
 	secret := get("APP_SECRET")
-	if len(secret) < 32 {
+	if len(secret) < 32 || (requireSecret && !hasMinimumSecretDiversity(secret)) {
 		if requireSecret {
-			return Config{}, errors.New("APP_SECRET must be at least 32 characters when REQUIRE_SECRET=true")
+			return Config{}, errors.New("APP_SECRET must be at least 32 characters with sufficient entropy when REQUIRE_SECRET=true")
 		}
 		buf := make([]byte, 32)
 		if _, err := rand.Read(buf); err != nil {
@@ -100,8 +101,20 @@ func LoadFromLookup(lookup func(string) (string, bool)) (Config, error) {
 		PollIntervalMinutes: pollMin,
 		NotifyAbsences:      parseBool(get("NOTIFY_ABSENCES"), true),
 		RequireSecret:       requireSecret,
+		TrustCFConnectingIP: parseBool(get("TRUST_CF_CONNECTING_IP"), false),
 		TrustedProxyCIDRs:   cidrs,
 	}, nil
+}
+
+func hasMinimumSecretDiversity(secret string) bool {
+	seen := make(map[byte]struct{}, 16)
+	for i := 0; i < len(secret); i++ {
+		seen[secret[i]] = struct{}{}
+		if len(seen) >= 8 {
+			return true
+		}
+	}
+	return false
 }
 
 func validateServiceURL(envKey, raw string) (string, error) {

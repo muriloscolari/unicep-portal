@@ -49,6 +49,11 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	release, ok := s.acquireFileDownloadSlot(w, r, "proxy:"+ra)
+	if !ok {
+		return
+	}
+	defer release()
 
 	raw, ct, _, _, err := s.portal.FetchRaw(r.Context(), ra, relPath)
 	if err != nil {
@@ -57,6 +62,23 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeSandboxedFileResponse(w, raw, ct, "", false, "")
+}
+
+func (s *Server) acquireFileDownloadSlot(w http.ResponseWriter, r *http.Request, rateKey string) (func(), bool) {
+	if !s.fileProxyLim.Allow(rateKey) {
+		w.Header().Set("Retry-After", "60")
+		writeErrorWithCode(w, http.StatusTooManyRequests, "rate_limited", "muitas solicitações de arquivo; aguarde um instante")
+		return nil, false
+	}
+	if s.fileSem == nil {
+		return func() {}, true
+	}
+	select {
+	case s.fileSem <- struct{}{}:
+		return func() { <-s.fileSem }, true
+	case <-r.Context().Done():
+		return nil, false
+	}
 }
 
 func (s *Server) authenticateProxyRequest(w http.ResponseWriter, r *http.Request, ticketKey string) (string, bool) {
@@ -101,15 +123,15 @@ func sanitizeDownloadFilename(raw string) string {
 	if out == "" {
 		return "arquivo"
 	}
-	if len(out) > 160 {
-		out = out[:160]
+	if runes := []rune(out); len(runes) > 160 {
+		out = string(runes[:160])
 	}
 	return out
 }
 
 func writeSandboxedFileResponse(w http.ResponseWriter, raw []byte, ct string, contentDisposition string, forceAttachment bool, requestedName string) {
 	safeCT, attach := sanitizeProxyContentType(ct)
-	w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data: https:; form-action 'none'; frame-ancestors 'none'")
+	w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; form-action 'none'; frame-ancestors 'none'")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("Cache-Control", "private, no-store")
@@ -148,8 +170,10 @@ func sanitizeProxyContentType(rawCT string) (contentType string, forceAttachment
 	mediaType = strings.ToLower(mediaType)
 	switch mediaType {
 	case "application/pdf", "image/png", "image/jpeg", "image/gif", "image/webp", "text/plain", "text/html":
-		if charset, ok := params["charset"]; ok && charset != "" {
-			return mediaType + "; charset=" + charset, false
+		if charset := strings.TrimSpace(params["charset"]); charset != "" {
+			if formatted := mime.FormatMediaType(mediaType, map[string]string{"charset": charset}); formatted != "" {
+				return formatted, false
+			}
 		}
 		return mediaType, false
 	default:

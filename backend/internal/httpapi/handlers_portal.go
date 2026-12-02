@@ -11,8 +11,20 @@ import (
 	"unicep-portal/internal/storage"
 )
 
+func (s *Server) allowPortalRead(w http.ResponseWriter, ra string) bool {
+	if !s.portalReadLim.Allow("portal:" + ra) {
+		w.Header().Set("Retry-After", "60")
+		writeErrorWithCode(w, http.StatusTooManyRequests, "rate_limited", "muitas consultas ao portal; aguarde um instante")
+		return false
+	}
+	return true
+}
+
 func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	claims := currentClaims(r)
+	if !s.allowPortalRead(w, claims.RA) {
+		return
+	}
 	homeHTML, info, nacOpen, err := s.portal.FetchHTML(r.Context(), claims.RA, "/ambiente_aluno/ambiente_estudante.asp")
 	if err != nil {
 		s.writePortalErr(w, err)
@@ -71,6 +83,9 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handlePeriods(w http.ResponseWriter, r *http.Request) {
 	claims := currentClaims(r)
+	if !s.allowPortalRead(w, claims.RA) {
+		return
+	}
 	gradesSel, _, _, err := s.portal.FetchHTML(r.Context(), claims.RA, "/ambiente_aluno/consulta_notas_primeira.asp")
 	if err != nil {
 		s.writePortalErr(w, err)
@@ -93,6 +108,9 @@ func (s *Server) handlePeriods(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleGrades(w http.ResponseWriter, r *http.Request) {
 	claims := currentClaims(r)
+	if !s.allowPortalRead(w, claims.RA) {
+		return
+	}
 	period := strings.TrimSpace(r.URL.Query().Get("period"))
 	if period == "" {
 		gradesSel, _, _, err := s.portal.FetchHTML(r.Context(), claims.RA, "/ambiente_aluno/consulta_notas_primeira.asp")
@@ -130,6 +148,9 @@ func (s *Server) handleGrades(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleReport(w http.ResponseWriter, r *http.Request) {
 	claims := currentClaims(r)
+	if !s.allowPortalRead(w, claims.RA) {
+		return
+	}
 	periodQuery := strings.TrimSpace(r.URL.Query().Get("period"))
 	if periodQuery == "" {
 		reportSel, _, _, err := s.portal.FetchHTML(r.Context(), claims.RA, "/ambiente_aluno/relatorios/boletim_geral.asp")
@@ -168,6 +189,9 @@ func (s *Server) handleReport(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSchedule(w http.ResponseWriter, r *http.Request) {
 	claims := currentClaims(r)
+	if !s.allowPortalRead(w, claims.RA) {
+		return
+	}
 	const baseSchedulePath = "/ambiente_aluno/relatorios/quadro_horarios.asp"
 	html, _, _, err := s.portal.FetchHTML(r.Context(), claims.RA, baseSchedulePath)
 	if err != nil {
@@ -226,6 +250,9 @@ func (s *Server) handleSchedule(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleCurriculum(w http.ResponseWriter, r *http.Request) {
 	claims := currentClaims(r)
+	if !s.allowPortalRead(w, claims.RA) {
+		return
+	}
 	transcriptHTML, _, _, err := s.portal.FetchHTML(r.Context(), claims.RA, "/modulo_matricula/relatorios/ficha_individual_todas_semDuplicidade.asp")
 	if err != nil {
 		s.writePortalErr(w, err)
@@ -266,6 +293,9 @@ func (s *Server) handleCurriculum(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleFinance(w http.ResponseWriter, r *http.Request) {
 	claims := currentClaims(r)
+	if !s.allowPortalRead(w, claims.RA) {
+		return
+	}
 	html, _, _, err := s.portal.FetchHTML(r.Context(), claims.RA, "/ambiente_aluno/relatorios/listaDebito.asp")
 	if err != nil {
 		s.writePortalErr(w, err)
@@ -288,6 +318,9 @@ func (s *Server) handleFinance(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleServices(w http.ResponseWriter, r *http.Request) {
 	claims := currentClaims(r)
+	if !s.allowPortalRead(w, claims.RA) {
+		return
+	}
 	docsHTML, _, _, err := s.portal.FetchHTML(r.Context(), claims.RA, "/ambiente_aluno/documentos_institucionais.asp")
 	if err != nil {
 		s.writePortalErr(w, err)
@@ -332,6 +365,10 @@ func (s *Server) handleAvaSSO(w http.ResponseWriter, r *http.Request) {
 func (s *Server) writePortalErr(w http.ResponseWriter, err error) {
 	if errors.Is(err, portal.ErrInvalidCredentials) || errors.Is(err, portal.ErrSessionExpired) {
 		writeError(w, http.StatusUnauthorized, "sessão expirada no portal da UNICEP; faça login novamente")
+		return
+	}
+	if errors.Is(err, portal.ErrFileTooLarge) {
+		writeError(w, http.StatusRequestEntityTooLarge, "o arquivo excede o limite de 16 MB")
 		return
 	}
 	writeError(w, http.StatusBadGateway, "erro ao consultar o portal da UNICEP")

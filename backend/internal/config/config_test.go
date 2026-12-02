@@ -43,8 +43,32 @@ func TestLoadFromLookupSecretPolicies(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected valid secret to pass: %v", err)
 	}
-	if !cfgStrict.RequireSecret || cfgStrict.AllowDevCORS {
+	if !cfgStrict.RequireSecret || cfgStrict.AllowDevCORS || cfgStrict.TrustCFConnectingIP {
 		t.Fatalf("unexpected flags: %+v", cfgStrict)
+	}
+
+	lowEntropy := func(k string) (string, bool) {
+		if k == "REQUIRE_SECRET" {
+			return "true", true
+		}
+		if k == "APP_SECRET" {
+			return "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", true
+		}
+		return "", false
+	}
+	if _, err := LoadFromLookup(lowEntropy); err == nil {
+		t.Fatal("expected low-entropy repeated APP_SECRET to be rejected")
+	}
+
+	cfEnabled := func(k string) (string, bool) {
+		if k == "TRUST_CF_CONNECTING_IP" {
+			return "true", true
+		}
+		return "", false
+	}
+	cfgCF, err := LoadFromLookup(cfEnabled)
+	if err != nil || !cfgCF.TrustCFConnectingIP {
+		t.Fatalf("expected TrustCFConnectingIP=true, got %+v err=%v", cfgCF, err)
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -34,37 +35,45 @@ var allowedProfiles = map[string]struct{}{
 
 // Server exposes the hardened BFF JSON API and optional static Compose Web assets.
 type Server struct {
-	cfg            config.Config
-	store          *storage.Store
-	crypto         *crypto.Service
-	portal         *portal.Manager
-	d2l            *d2l.Manager
-	worker         *poller.Worker
-	loginIPLim     *rateLimiter
-	loginRALim     *rateLimiter
-	actionRALim    *rateLimiter
-	d2lOverviewLim *rateLimiter
-	d2lDetailLim   *rateLimiter
-	d2lTicketLim   *rateLimiter
-	trustedProxies []*net.IPNet
+	cfg               config.Config
+	store             *storage.Store
+	crypto            *crypto.Service
+	portal            *portal.Manager
+	d2l               *d2l.Manager
+	worker            *poller.Worker
+	loginIPLim        *rateLimiter
+	loginRALim        *rateLimiter
+	actionRALim       *rateLimiter
+	portalReadLim     *rateLimiter
+	fileProxyLim      *rateLimiter
+	d2lOverviewLim    *rateLimiter
+	d2lOverviewAllLim *rateLimiter
+	d2lDetailLim      *rateLimiter
+	d2lTicketLim      *rateLimiter
+	fileSem           chan struct{}
+	trustedProxies    []*net.IPNet
 }
 
 // NewServer constructs the HTTP API router and security middleware chain.
 func NewServer(cfg config.Config, store *storage.Store, cry *crypto.Service, pm *portal.Manager, worker *poller.Worker, d2lMgr *d2l.Manager) http.Handler {
 	s := &Server{
-		cfg:            cfg,
-		store:          store,
-		crypto:         cry,
-		portal:         pm,
-		d2l:            d2lMgr,
-		worker:         worker,
-		loginIPLim:     newRateLimiter(10, 5*time.Minute),
-		loginRALim:     newRateLimiter(6, 5*time.Minute),
-		actionRALim:    newRateLimiter(20, 1*time.Minute),
-		d2lOverviewLim: newRateLimiter(12, 1*time.Minute),
-		d2lDetailLim:   newRateLimiter(30, 1*time.Minute),
-		d2lTicketLim:   newRateLimiter(60, 1*time.Minute),
-		trustedProxies: parseCIDRs(cfg.TrustedProxyCIDRs),
+		cfg:               cfg,
+		store:             store,
+		crypto:            cry,
+		portal:            pm,
+		d2l:               d2lMgr,
+		worker:            worker,
+		loginIPLim:        newRateLimiter(10, 5*time.Minute),
+		loginRALim:        newRateLimiter(6, 5*time.Minute),
+		actionRALim:       newRateLimiter(20, 1*time.Minute),
+		portalReadLim:     newRateLimiter(60, 1*time.Minute),
+		fileProxyLim:      newRateLimiter(120, 1*time.Minute),
+		d2lOverviewLim:    newRateLimiter(12, 1*time.Minute),
+		d2lOverviewAllLim: newRateLimiter(30, 1*time.Minute),
+		d2lDetailLim:      newRateLimiter(30, 1*time.Minute),
+		d2lTicketLim:      newRateLimiter(60, 1*time.Minute),
+		fileSem:           make(chan struct{}, 16),
+		trustedProxies:    parseCIDRs(cfg.TrustedProxyCIDRs),
 	}
 
 	mux := http.NewServeMux()
@@ -146,8 +155,14 @@ func (s *Server) isAllowedOrigin(origin string) bool {
 	if s.cfg.CORSOrigin != "" && origin == s.cfg.CORSOrigin {
 		return true
 	}
-	if s.cfg.AllowDevCORS && (strings.HasPrefix(origin, "http://localhost:") || strings.HasPrefix(origin, "http://127.0.0.1:")) {
-		return true
+	if s.cfg.AllowDevCORS {
+		u, err := url.Parse(origin)
+		if err == nil && strings.EqualFold(u.Scheme, "http") && u.User == nil && u.Path == "" && u.RawQuery == "" && u.Fragment == "" {
+			host := strings.ToLower(u.Hostname())
+			if host == "localhost" || host == "127.0.0.1" {
+				return true
+			}
+		}
 	}
 	return false
 }

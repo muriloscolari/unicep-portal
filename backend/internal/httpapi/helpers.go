@@ -169,8 +169,10 @@ func (s *Server) clientIP(r *http.Request) string {
 		return host
 	}
 
-	if cfIP := net.ParseIP(strings.TrimSpace(r.Header.Get("CF-Connecting-IP"))); cfIP != nil {
-		return cfIP.String()
+	if s.cfg.TrustCFConnectingIP {
+		if cfIP := net.ParseIP(strings.TrimSpace(r.Header.Get("CF-Connecting-IP"))); cfIP != nil {
+			return cfIP.String()
+		}
 	}
 	if xri := net.ParseIP(strings.TrimSpace(r.Header.Get("X-Real-IP"))); xri != nil {
 		return xri.String()
@@ -205,6 +207,9 @@ func newRateLimiter(limit int, window time.Duration) *rateLimiter {
 }
 
 func (l *rateLimiter) Allow(key string) bool {
+	if l == nil {
+		return true
+	}
 	now := time.Now()
 	cutoff := now.Add(-l.window)
 

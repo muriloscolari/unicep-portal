@@ -51,9 +51,29 @@ func (m *Manager) GetOverviewWithOptions(ctx context.Context, ra string, forceRe
 		m.overviewMu.Lock()
 		delete(m.overviewInflight, ra)
 		if err == nil && resp.Complete {
+			now := time.Now()
+			for k, v := range m.overviewCache {
+				if !now.Before(v.expiresAt) {
+					delete(m.overviewCache, k)
+				}
+			}
+			for len(m.overviewCache) >= maxSessions {
+				var oldestKey string
+				var oldestExp time.Time
+				for k, v := range m.overviewCache {
+					if oldestKey == "" || v.expiresAt.Before(oldestExp) {
+						oldestKey = k
+						oldestExp = v.expiresAt
+					}
+				}
+				if oldestKey == "" {
+					break
+				}
+				delete(m.overviewCache, oldestKey)
+			}
 			m.overviewCache[ra] = cachedOverview{
 				resp:      resp,
-				expiresAt: time.Now().Add(overviewCacheTTL),
+				expiresAt: now.Add(overviewCacheTTL),
 			}
 		}
 		m.overviewMu.Unlock()

@@ -22,6 +22,7 @@ services:
       APP_SECRET: "${APP_SECRET:?Defina APP_SECRET com pelo menos 32 caracteres no .env}"
       CORS_ORIGIN: ${CORS_ORIGIN:-https://unicep.muriloscolari.me}
       ALLOW_DEV_CORS: "false"
+      TRUST_CF_CONNECTING_IP: ${TRUST_CF_CONNECTING_IP:-true}
       TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:-127.0.0.1/8,::1/128,172.16.0.0/12}
       PORTAL_BASE_URL: ${PORTAL_BASE_URL:-https://cdseducacional.com.br}
       D2L_BASE_URL: ${D2L_BASE_URL:-https://salavirtual.unicep.edu.br}
